@@ -1,0 +1,252 @@
+services:
+  # ---------- Datastores ----------
+  mongo:
+    image: mongo:6
+    container_name: mongo
+    ports: ['27017:27017']
+    volumes:
+      - mongo-data:/data/db
+    environment:
+      - MONGO_INITDB_DATABASE=erp
+    restart: unless-stopped
+
+  mongo-express:
+    image: mongo-express
+    restart: unless-stopped
+    ports: ['8081:8081']
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://mongo:27017
+      ME_CONFIG_BASICAUTH_USERNAME: admin
+      ME_CONFIG_BASICAUTH_PASSWORD: password
+    depends_on: [mongo]
+
+  postgres:
+    image: postgres:17.2
+    container_name: postgres
+    ports: ['5432:5432']
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=appdb
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d
+    restart: unless-stopped
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: pgadmin
+    ports: ['5050:80']
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=admin@local.com
+      - PGADMIN_DEFAULT_PASSWORD=admin
+    depends_on: [postgres]
+    restart: unless-stopped
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: mssql
+    ports: ['1433:1433']
+    environment:
+      - ACCEPT_EULA=Y
+      - SA_PASSWORD=YourStrong!Passw0rd
+      - MSSQL_AGENT_ENABLED=true
+    volumes:
+      - mssql-data:/var/opt/mssql
+    restart: unless-stopped
+
+  redis:
+    image: redis:latest
+    container_name: redis
+    ports: ['6379:6379']
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    ports: ['9002:9002', '9001:9001']
+    volumes:
+      - minio-data:/data
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on: [minio]
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set local http://minio:9002 minioadmin minioadmin) do sleep 1; done;
+      /usr/bin/mc mb -p local/erp || true;
+      /usr/bin/mc mb -p local/ml || true;
+      exit 0;
+      "
+    restart: "no"
+
+  # ---------- Auth ----------
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: keycloak
+    command: start-dev --http-port=8080
+    environment:
+      - KEYCLOAK_ADMIN=admin
+      - KEYCLOAK_ADMIN_PASSWORD=admin
+      - KC_DB=postgres
+      - KC_DB_URL_HOST=postgres
+      - KC_DB_URL_PORT=5432
+      - KC_DB_URL_DATABASE=keycloak
+      - KC_DB_USERNAME=keycloak
+      - KC_DB_PASSWORD=keycloak
+    ports: ['8080:8080']
+    depends_on: [postgres]
+    restart: unless-stopped
+
+  # ---------- Kafka ----------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+    ports: ['2181:2181']
+    restart: unless-stopped
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    depends_on: [zookeeper]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    ports: ['9092:9092']
+    restart: unless-stopped
+
+  kafdrop:
+    image: obsidiandynamics/kafdrop
+    container_name: kafdrop
+    environment:
+      KAFKA_BROKERCONNECT: "kafka:9092"
+    ports: ['9000:9000']
+    depends_on: [kafka]
+    restart: unless-stopped
+
+  # ---------- Observability: Logs (ELK) ----------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.2
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports: ['9200:9200', '9300:9300']
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.12.2
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports: ['5601:5601']
+    depends_on: [elasticsearch]
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.12.2
+    container_name: logstash
+    ports: ['5044:5044']  # beats input
+    volumes:
+      - ./infra/logstash/pipeline:/usr/share/logstash/pipeline:ro
+    depends_on: [elasticsearch]
+    restart: unless-stopped
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.12.2
+    container_name: filebeat
+    user: root
+    depends_on: [logstash]
+    volumes:
+      - ./infra/filebeat/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["--strict.perms=false", "-e"]
+    restart: unless-stopped
+
+  # ---------- Observability: Metrics (Prometheus + Grafana) ----------
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports: ['9090:9090']
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports: ['3001:3000']
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+  # ---------- Your current API (оставляем как есть) ----------
+ # main-api:
+ #   build: ./main-api
+ #   ports: ['3000:3000']
+ #   volumes:
+ #     - ./main-api/ssl:/app/ssl
+ #   environment:
+ #     - MONGO_URI=mongodb://mongo:27017/erp
+ #     - KAFKA_BROKER=kafka:9092
+ #   env_file:
+ #     - main-api/.env
+ #   depends_on:
+ #     - mongo
+ #     - kafka
+ #   restart: unless-stopped
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.98.0
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./infra/otel/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports: ["4317:4317", "4318:4318"] # OTLP gRPC/HTTP
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.53
+    ports:
+      - "16686:16686" # UI
+      #- "4317:4317"   # OTLP gRPC
+      #- "4318:4318"   # OTLP HTTP
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    restart: unless-stopped
+
+  tempo:
+    image: grafana/tempo:latest
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./infra/tempo/tempo.yaml:/etc/tempo.yaml:ro
+    ports:
+      - "3200:3200" # HTTP API (Grafana -> Tempo)
+      - "4319:4317" # OTLP gRPC (если хочешь слать напрямую в Tempo)
+      - "4320:4318" # OTLP HTTP
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
+  postgres-data:
+  mssql-data:
+  minio-data:
+  es-data:
+  grafana-data:
+  prometheus-data:
